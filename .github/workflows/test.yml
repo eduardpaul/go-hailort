@@ -1,0 +1,41 @@
+name: Tests
+
+# The root package needs libhailort (cgo), which a plain runner doesn't have: CI covers
+# the pure-Go postprocess package. Root-package and device tests run on a machine with
+# HailoRT (see docs/main.md, Testing).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  postprocess:
+    name: postprocess (Go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.26", "stable"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
+      - name: Check go mod tidy
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod
+      - name: Build without cgo
+        run: CGO_ENABLED=0 go build ./postprocess/...
+      - name: Vet
+        run: CGO_ENABLED=0 go vet ./postprocess/...
+      - name: Test
+        run: go test -race -shuffle=on -coverprofile=coverage.out ./postprocess/...
+      - name: Fuzz briefly
+        run: |
+          go test -run='^$' -fuzz=FuzzNMSByClass -fuzztime=20s ./postprocess/
+          go test -run='^$' -fuzz=FuzzYOLO26Decode -fuzztime=20s ./postprocess/

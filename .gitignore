@@ -1,0 +1,14 @@
+# Models (download them; most YOLO weights are AGPL-3.0 and not ours to ship)
+*.hef
+
+# HailoRT writes its log to the working directory (or $HAILORT_LOGGER_PATH)
+hailort.log
+
+# Local workspace with sibling modules
+go.work
+go.work.sum
+
+# Go build and test artifacts
+*.test
+*.out
+/bench
