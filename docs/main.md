@@ -3,8 +3,9 @@
 Go bindings for **HailoRT**, the runtime of Hailo AI accelerators, plus pure-Go decoders
 for the output formats of common detection models.
 
-Status: v0.1.0. The binding, NMS parsing and the YOLO26 decoder run on a Raspberry Pi 5
-with a Hailo‑8 M.2 card (see [Measured](#measured)); unit, fuzz and device tests pass.
+Status: v0.2.0. The binding (one model or several on a shared Device), NMS parsing and
+the YOLO26 and YOLOv8 pose decoders run on a Raspberry Pi 5 with a Hailo‑8 M.2 card (see
+[Measured](#measured)); unit, fuzz and device tests pass.
 
 ## Why
 
@@ -94,18 +95,33 @@ if err != nil {
 defer md.Close()
 
 md.Input()   // StreamInfo{Name, Width, Height, Features, FrameSize}
-md.Outputs() // []StreamInfo{…, Order, NMS, NMSClasses, NMSMaxPerClass, …} (a copy)
+md.Outputs() // []StreamInfo{…, Order, NMS, NMSClasses, NMSMaxPerClass, QuantZero, QuantScale} (a copy)
 
 err = md.Infer(frames, func(i int, outs [][]float32) {
     // outputs of frames[i], in Outputs() order; slices are reused after return
 })
 ```
 
+Several models (a detector and a pose model) share one **Device**:
+
+```go
+dev, err := hailort.OpenDevice(false) // false: check library and driver versions
+det, err := dev.Open("yolo26m.hef", hailort.Options{Batch: 3})
+pose, err := dev.Open("yolov8s_pose_h8.hef", hailort.Options{Batch: 3})
+// … Infer on either, from any goroutine …
+det.Close(); pose.Close()
+dev.Close() // ErrInUse while a model opened on it is still open
+```
+
 Decisions:
 
-- **One vdevice per Model, with HailoRT's round-robin scheduler.** Network groups
-  activate themselves, so callers never call activate/deactivate. Several Models
-  (several HEFs) can share the device; the scheduler time-slices them.
+- **A vdevice with HailoRT's round-robin scheduler.** Network groups activate
+  themselves, so callers never call activate/deactivate. `Open` makes a vdevice for its
+  one Model; a process can create only **one** vdevice on a single Hailo‑8 (a second
+  fails with `HAILO_OUT_OF_PHYSICAL_DEVICES`, measured), so several HEFs go on one
+  `Device` (`OpenDevice`, `Device.Open`), and the scheduler time-slices them. A Model
+  on a Device doesn't release the vdevice when it closes; the Device does, once its
+  Models are closed.
 - **Input is UINT8, NHWC, exactly the model's input size.** The HEFs in the Model Zoo
   normalize on the device, so raw RGB bytes go straight in. Letterboxing is the
   caller's job, because only the caller knows the camera geometry.
@@ -122,12 +138,17 @@ Decisions:
   45+ fps (see [Measured](#measured)).
 - **One process per device.** Without HailoRT's multi-process service (`hailort_service`,
   `multi_process_service: true` in the vdevice params), a second process that opens the
-  device gets `HAILO_OUT_OF_PHYSICAL_DEVICES`. Several Models in one process are fine.
-  Supporting the service is a later option (`Options.MultiProcess`).
+  device gets `HAILO_OUT_OF_PHYSICAL_DEVICES`. Several Models in one process share a
+  `Device`. Supporting the service is a later option (`Options.MultiProcess`).
 - **Concurrency.** A Model is safe for concurrent use: `Infer` holds the Model's mutex,
-  so frames from several goroutines are serialized into whole batches. A caller that
-  wants pipelining (write batch N+1 while reading batch N) can open two Models on the
-  same HEF; the scheduler interleaves them.
+  so frames from several goroutines are serialized into whole batches. Models on one
+  Device run from separate goroutines (tested). A caller that wants pipelining (write
+  batch N+1 while reading batch N) can open the same HEF twice on a Device; the
+  scheduler interleaves them.
+- **Quantization info.** Outputs come dequantized, and `QuantZero`/`QuantScale` tell
+  their range: `(0 − QuantZero) × QuantScale` is the lowest value. A score output that
+  can't go below 0 holds probabilities (the HEF ends in a sigmoid), one that can holds
+  logits.
 - **Buffers.** Output buffers are allocated once per Model and reused; the callback
   must copy what it keeps. Input frames are passed by pointer, with no copy.
 - **Errors.** A failed HailoRT call is a `*CallError{Op, Status}`: `Op` names the step
@@ -202,8 +223,26 @@ boxes, err = dec.Decode(outs, minScore, keep) // error if outs don't match the s
     are scanned.
   - Each cell keeps its best class, then the top‑k cells by score. There's no NMS
     (YOLO26 is NMS-free); an optional per-class NMS at IoU 0.7 is a safety net.
+- **YOLOv8 pose** (`yolov8s_pose`, `yolov8m_pose`; Model Zoo and Raspberry Pi
+  `hailo-models`): per stride a box tensor (`H×W×64`: 16 bins per side, distribution
+  focal loss), a score tensor (`H×W×1`) and a keypoint tensor (`H×W×51`: x, y,
+  visibility for the 17 COCO keypoints). Each box side is the expectation of a softmax
+  over its bins (distances in cells, as in YOLO26); keypoint `x = (2·raw + col)·stride`;
+  visibilities are logits. The Model Zoo HEFs end the score branch with a sigmoid
+  (`yolov8s_pose_h8`: zero point 0, so no negative values; measured), so scores are
+  compared as probabilities unless `ScoreLogits` is set. Top‑k, then NMS at IoU 0.7
+  (YOLOv8 isn't NMS-free).
+
+  ```go
+  dec, err := postprocess.NewYOLOv8Pose(640, shapesFrom(pose.Outputs()))
+  poses, err := dec.Decode(outs, 0.25) // []Pose{Box, Keypoints []Keypoint{X, Y, Score}}
+  ```
+
+  Checked on a device against `yolo26m` person boxes on Ultralytics' sample images:
+  matched boxes at IoU 0.93–0.98, skeletons on the bodies.
 - Tensors are matched by shape, not by name: box (C = 4) and class tensors pair up by
-  grid size, and the stride is input size / grid width. Output order from HailoRT is
+  grid size, and the stride is input size / grid width (for pose: 1 channel is the
+  score, a multiple of 3 the keypoints, of 4 the box). Output order from HailoRT is
   not the order `hailortcli parse-hef` prints.
 
 ## Measured
@@ -232,6 +271,10 @@ Through the binding, from Go (frames from ffmpeg, 640×640 RGB):
 Multi-context models cost more host CPU (context switching, host-side NMS) than the
 single-context `yolov8s_h8`.
 
+Two models on one Device, in goculus (three cameras at 5 fps of a scene with four
+people, batch 3): `yolo26m` alone 92 ms per batch, 9.5 % CPU, 113 MB; with
+`yolov8s_pose_h8` on the frames with people, 129 ms, 16.8 %, 169 MB, still 15 fps.
+
 Throughput through `Infer` (`examples/bench`, random frames, one goroutine):
 `yolov8s_h8` 95 fps (10.6 ms per frame), `yolo26m` batch 3 32 fps, `yolov11m` batch 3
 30 fps. That's below `hailortcli benchmark` (281 / 45 / 43) because `Infer` is
@@ -243,14 +286,15 @@ the host writes and reads. Real use (a few cameras at 5 fps) needs 15 fps. Pipel
 
 - `postprocess` (no cgo; runs in CI): table tests with synthetic tensors (box math,
   thresholds, the `keep` filter, wrong output shapes), runnable examples, and fuzz tests
-  (`FuzzNMSByClass`, `FuzzYOLO26Decode`: arbitrary buffers never panic). Golden tests from
-  recorded real outputs are still to add.
+  (`FuzzNMSByClass`, `FuzzYOLO26Decode`, `FuzzYOLOv8PoseDecode`: arbitrary buffers never
+  panic). Golden tests from recorded real outputs are still to add.
 - `hailort` without a device (needs libhailort): status errors, option checks, the
   version check against a fake driver version file.
 - `hailort` on a device, behind the `hailo_device` build tag:
-  `HAILORT_TEST_HEF=… go test -tags hailo_device ./...`. Open/close loops, batch order
-  with a partial batch, closed and broken Models, and a 20 s concurrent run with
-  CPU-bound goroutines that would hit the EINTR bug without the signal mask.
+  `HAILORT_TEST_HEF=… [HAILORT_TEST_HEF2=…] go test -tags hailo_device ./...`. Open/close
+  loops, batch order with a partial batch, closed and broken Models, a 20 s concurrent
+  run with CPU-bound goroutines that would hit the EINTR bug without the signal mask, and
+  two Models on one Device from two goroutines (a second vdevice refused, `ErrInUse`).
 - `go test -race` doesn't run on Raspberry Pi 5 kernels (47-bit address space;
   ThreadSanitizer needs 48): run it in CI or on another machine.
 - `examples/bench` reproduces the [Measured](#measured) numbers.
@@ -276,5 +320,8 @@ are AGPL‑3.0 (Ultralytics).
    YOLO26), typed errors, version check~~ (2026‑12‑01).
 2. Device tests and `examples/bench`.
 3. Golden tests from recorded outputs of real HEFs.
-4. Later, if needed: raw YOLOv8/11 decoding (DFL) for HEFs compiled without the NMS op;
-   asynchronous inference (HailoRT's async API) for pipelining in one Model.
+4. ~~Shared Device for several models; YOLOv8 pose decoding; quantization info~~
+   (2026‑12‑01, v0.2.0).
+5. Later, if needed: raw YOLOv8/11 detection decoding (the DFL code is there, in the pose
+   decoder) for HEFs compiled without the NMS op; asynchronous inference (HailoRT's
+   async API) for pipelining in one Model.

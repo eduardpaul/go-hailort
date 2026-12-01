@@ -1,8 +1,9 @@
 //go:build hailo_device
 
-// Tests that need a Hailo device and a HEF:
+// Tests that need a Hailo device and a HEF (and a second one for the shared device):
 //
-//	HAILORT_TEST_HEF=/path/to/yolov8s_h8.hef go test -tags hailo_device ./...
+//	HAILORT_TEST_HEF=/path/to/yolov8s_h8.hef HAILORT_TEST_HEF2=/path/to/yolov8s_pose_h8.hef \
+//	    go test -tags hailo_device ./...
 package hailort
 
 import (
@@ -148,4 +149,61 @@ func TestPanicMarksBroken(t *testing.T) {
 	if err := md.Infer(frames(md, 1), func(int, [][]float32) {}); !errors.Is(err, ErrBroken) {
 		t.Fatalf("after a panic: %v, want ErrBroken", err)
 	}
+}
+
+// Two models on one Device, inferring from two goroutines; a second virtual device in the
+// same process is refused; the Device can't close under open models.
+func TestSharedDevice(t *testing.T) {
+	hef := testHEF(t)
+	hef2 := os.Getenv("HAILORT_TEST_HEF2")
+	if hef2 == "" {
+		hef2 = hef
+	}
+	dev, err := OpenDevice(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := dev.Open(hef, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := dev.Open(hef2, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(hef, Options{}); !errors.Is(err, StatusOutOfPhysicalDevices) {
+		t.Errorf("a second virtual device: %v, want %v", err, StatusOutOfPhysicalDevices)
+	}
+	var wg sync.WaitGroup
+	for _, md := range []*Model{a, b} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if err := md.Infer(frames(md, 1), func(int, [][]float32) {}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := dev.Close(); !errors.Is(err, ErrInUse) {
+		t.Fatalf("close with open models: %v, want ErrInUse", err)
+	}
+	if err := errors.Join(a.Close(), b.Close(), a.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := dev.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dev.Open(hef, Options{}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("open on a closed device: %v", err)
+	}
+	// The device is free again: a model of its own opens.
+	md, err := Open(hef, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	md.Close()
 }

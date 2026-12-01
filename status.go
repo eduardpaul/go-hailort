@@ -27,6 +27,7 @@ const (
 	StatusDriverNotInstalled    = Status(C.HAILO_DRIVER_NOT_INSTALLED)
 	StatusOutOfFWMemory         = Status(C.HAILO_OUT_OF_FW_MEMORY)
 	StatusNotSupported          = Status(C.HAILO_NOT_SUPPORTED)
+	StatusOutOfPhysicalDevices  = Status(C.HAILO_OUT_OF_PHYSICAL_DEVICES)
 )
 
 // Error is HailoRT's name for the status and its number, e.g. "HAILO_TIMEOUT (4)".

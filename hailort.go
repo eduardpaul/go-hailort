@@ -74,6 +74,10 @@ type StreamInfo struct {
 	NMSClasses, NMSMaxPerClass int
 	// FrameSize is the size of one frame's buffer in bytes.
 	FrameSize int
+	// The device's quantization: device value q means (q − QuantZero) × QuantScale. Outputs
+	// come dequantized; this tells what range they can take (from (0 − QuantZero) ×
+	// QuantScale up), e.g. whether a score output holds probabilities or logits.
+	QuantZero, QuantScale float32
 }
 
 // Options for Open.
@@ -88,10 +92,12 @@ type Options struct {
 	SkipVersionCheck bool
 }
 
-// Model is one HEF configured on the device. Create it with Open.
+// Model is one HEF configured on the device. Create it with Open, or with Device.Open to
+// run several models.
 type Model struct {
 	mu      sync.Mutex
 	m       *C.ghrt_model
+	dev     *Device // the shared device it runs on (nil: a vdevice of its own)
 	batch   int
 	input   StreamInfo
 	outputs []StreamInfo
@@ -103,8 +109,10 @@ var (
 	// ErrVersionMismatch is returned by Open when libhailort and the hailo_pci driver
 	// have different versions. The device refuses to work then; install the same version.
 	ErrVersionMismatch = errors.New("hailort: library and driver versions differ")
-	// ErrClosed is returned by calls on a closed Model.
+	// ErrClosed is returned by calls on a closed Model or Device.
 	ErrClosed = errors.New("hailort: model is closed")
+	// ErrInUse is returned by Device.Close while models opened on it are still open.
+	ErrInUse = errors.New("hailort: device still has open models")
 	// ErrBroken is returned by Infer after an earlier Infer failed part way through a
 	// batch: outputs of that batch may still be queued, so later outputs would belong to
 	// the wrong frames. Close the Model and open it again.
@@ -114,8 +122,77 @@ var (
 // driverVersionPath is where the loaded driver reports its version (a variable for tests).
 var driverVersionPath = "/sys/module/hailo_pci/version"
 
-// Open loads the HEF at path onto the device.
+// Device is the accelerator as one virtual device that several models share. A process
+// can create only one virtual device on a single Hailo‑8 (a second Open fails with
+// StatusOutOfPhysicalDevices), so to run a detector and a pose model together, open a
+// Device and load both with Device.Open; the round-robin scheduler interleaves them.
+// Open (the function) is the shortcut for one model.
+type Device struct {
+	mu     sync.Mutex
+	v      C.hailo_vdevice
+	models int
+}
+
+// OpenDevice creates the virtual device. skipVersionCheck skips comparing the library
+// with the driver (see Options).
+func OpenDevice(skipVersionCheck bool) (*Device, error) {
+	if !skipVersionCheck {
+		if err := checkVersions(); err != nil {
+			return nil, err
+		}
+	}
+	d := &Device{}
+	var op *C.char
+	if rc := C.ghrt_device_open(&d.v, &op); rc != 0 {
+		return nil, callErr(C.GoString(op), rc)
+	}
+	return d, nil
+}
+
+// Open loads the HEF at path onto the shared device. opt.SkipVersionCheck is ignored
+// (OpenDevice checked).
+func (d *Device) Open(path string, opt Options) (*Model, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.v == nil {
+		return nil, ErrClosed
+	}
+	md, err := open(path, opt, d)
+	if err != nil {
+		return nil, err
+	}
+	md.dev = d // only now: open's own error path closes md under d.mu, without release
+	d.models++
+	return md, nil
+}
+
+// Close releases the device. Close every model opened on it first (else ErrInUse).
+func (d *Device) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.v == nil {
+		return nil
+	}
+	if d.models > 0 {
+		return fmt.Errorf("%w (%d)", ErrInUse, d.models)
+	}
+	rc := C.ghrt_device_close(d.v)
+	d.v = nil
+	return callErr("release vdevice", rc)
+}
+
+// Open loads the HEF at path onto the device, on a virtual device of its own.
 func Open(path string, opt Options) (*Model, error) {
+	if !opt.SkipVersionCheck {
+		if err := checkVersions(); err != nil {
+			return nil, err
+		}
+	}
+	return open(path, opt, nil)
+}
+
+// open loads the HEF on dev (nil: a vdevice of its own). dev's lock is held.
+func open(path string, opt Options, dev *Device) (*Model, error) {
 	if opt.Batch < 1 {
 		opt.Batch = 1
 	}
@@ -128,12 +205,6 @@ func Open(path string, opt Options) (*Model, error) {
 	if opt.Queue < opt.Batch || opt.Queue > math.MaxUint32 {
 		return nil, fmt.Errorf("hailort: queue %d must be between the batch (%d) and %d", opt.Queue, opt.Batch, uint32(math.MaxUint32))
 	}
-	if !opt.SkipVersionCheck {
-		if err := checkVersions(); err != nil {
-			return nil, err
-		}
-	}
-
 	cm := (*C.ghrt_model)(C.calloc(1, C.sizeof_ghrt_model))
 	if cm == nil {
 		return nil, fmt.Errorf("hailort: %q: %w", path, StatusOutOfHostMemory)
@@ -141,7 +212,13 @@ func Open(path string, opt Options) (*Model, error) {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	var op *C.char
-	if rc := C.ghrt_open(cpath, C.uint16_t(opt.Batch), C.uint32_t(opt.Queue), cm, &op); rc != 0 {
+	var rc C.int
+	if dev != nil {
+		rc = C.ghrt_open_on(dev.v, cpath, C.uint16_t(opt.Batch), C.uint32_t(opt.Queue), cm, &op)
+	} else {
+		rc = C.ghrt_open(cpath, C.uint16_t(opt.Batch), C.uint32_t(opt.Queue), cm, &op)
+	}
+	if rc != 0 {
 		C.free(unsafe.Pointer(cm))
 		return nil, fmt.Errorf("%q: %w", path, callErr(C.GoString(op), rc))
 	}
@@ -174,6 +251,8 @@ func goInfo(si *C.ghrt_stream_info) StreamInfo {
 		NMSClasses:     int(si.nms_classes),
 		NMSMaxPerClass: int(si.nms_max_per_class),
 		FrameSize:      int(si.frame_size),
+		QuantZero:      float32(si.qp_zp),
+		QuantScale:     float32(si.qp_scale),
 	}
 }
 
@@ -267,7 +346,18 @@ func (md *Model) Close() error {
 	rc := C.ghrt_close(md.m)
 	C.free(unsafe.Pointer(md.m))
 	md.m = nil
+	md.release()
 	return callErr("close", rc)
+}
+
+// release tells the shared device this model is gone.
+func (md *Model) release() {
+	if d := md.dev; d != nil {
+		d.mu.Lock()
+		d.models--
+		d.mu.Unlock()
+		md.dev = nil
+	}
 }
 
 // LibraryVersion is the version of the libhailort in use, "major.minor.revision".

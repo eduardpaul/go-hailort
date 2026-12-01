@@ -13,6 +13,7 @@
 
 typedef struct {
     hailo_vdevice vdev;
+    int owns_vdev; // created for this model alone (released with it)
     hailo_hef hef;
     hailo_configured_network_group ng;
     hailo_input_vstream in;
@@ -38,6 +39,12 @@ typedef struct {
 // activate themselves). Input UINT8; outputs FLOAT32, raw ones in NHWC order. On failure
 // *op names the step that failed and nothing is left open.
 int ghrt_open(const char *path, uint16_t batch, uint32_t queue, ghrt_model *m, const char **op);
+// ghrt_device_open creates a vdevice (round-robin scheduler) for several models to share:
+// load each with ghrt_open_on, close them all, then ghrt_device_close it. A process can
+// create only one vdevice on a single accelerator.
+int ghrt_device_open(hailo_vdevice *v, const char **op);
+int ghrt_device_close(hailo_vdevice v);
+int ghrt_open_on(hailo_vdevice v, const char *path, uint16_t batch, uint32_t queue, ghrt_model *m, const char **op);
 int ghrt_input_info(ghrt_model *m, ghrt_stream_info *out);
 int ghrt_output_info(ghrt_model *m, size_t i, ghrt_stream_info *out);
 int ghrt_set_nms_score_threshold(ghrt_model *m, size_t i, float th);

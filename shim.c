@@ -9,7 +9,8 @@
 // others). HailoRT waits on its queues with poll() and treats EINTR as fatal ("poll failed
 // with errno=4", then HAILO_INTERNAL_FAILURE). So every HailoRT call runs with the
 // asynchronous signals blocked on the calling thread, and the threads HailoRT starts for
-// itself are created inside ghrt_open, under that mask, so they inherit it. Synchronous
+// itself are created inside ghrt_open (or ghrt_device_open), under that mask, so they
+// inherit it. Synchronous
 // (crash) signals stay deliverable, so a crash still gets a Go traceback.
 static void block_signals(sigset_t *old) {
     sigset_t s;
@@ -66,7 +67,7 @@ static int close_model(ghrt_model *m) {
     if (m->n_out > 0) KEEP_FIRST(hailo_release_output_vstreams(m->out, m->n_out));
     if (m->in != NULL) KEEP_FIRST(hailo_release_input_vstreams(&m->in, 1));
     if (m->hef != NULL) KEEP_FIRST(hailo_release_hef(m->hef));
-    if (m->vdev != NULL) KEEP_FIRST(hailo_release_vdevice(m->vdev));
+    if (m->vdev != NULL && m->owns_vdev) KEEP_FIRST(hailo_release_vdevice(m->vdev));
 #undef KEEP_FIRST
     memset(m, 0, sizeof(*m));
     return (int)first;
@@ -82,13 +83,25 @@ static int close_model(ghrt_model *m) {
         }                                \
     } while (0)
 
-static int open_model(const char *path, uint16_t batch, uint32_t queue, ghrt_model *m, const char **op) {
+static hailo_status create_vdevice(hailo_vdevice *v) {
+    hailo_vdevice_params_t vp;
+    hailo_status st = hailo_init_vdevice_params(&vp);
+    if (st != HAILO_SUCCESS) return st;
+    vp.scheduling_algorithm = HAILO_SCHEDULING_ALGORITHM_ROUND_ROBIN;
+    return hailo_create_vdevice(&vp, v);
+}
+
+// open_model loads the HEF on vdev, or on a vdevice of its own when vdev is NULL.
+static int open_model(hailo_vdevice vdev, const char *path, uint16_t batch, uint32_t queue, ghrt_model *m,
+                      const char **op) {
     memset(m, 0, sizeof(*m));
 
-    hailo_vdevice_params_t vp;
-    TRY("init vdevice params", hailo_init_vdevice_params(&vp));
-    vp.scheduling_algorithm = HAILO_SCHEDULING_ALGORITHM_ROUND_ROBIN;
-    TRY("create vdevice", hailo_create_vdevice(&vp, &m->vdev));
+    if (vdev == NULL) {
+        TRY("create vdevice", create_vdevice(&m->vdev));
+        m->owns_vdev = 1;
+    } else {
+        m->vdev = vdev;
+    }
     TRY("load HEF", hailo_create_hef_file(&m->hef, path));
 
     // hailo_configure_params_t is large (per-stream arrays): keep it off the stack.
@@ -147,9 +160,38 @@ static int open_model(const char *path, uint16_t batch, uint32_t queue, ghrt_mod
 int ghrt_open(const char *path, uint16_t batch, uint32_t queue, ghrt_model *m, const char **op) {
     sigset_t old;
     block_signals(&old);
-    int rc = open_model(path, batch, queue, m, op);
+    int rc = open_model(NULL, path, batch, queue, m, op);
     restore_signals(&old);
     return rc;
+}
+
+int ghrt_open_on(hailo_vdevice v, const char *path, uint16_t batch, uint32_t queue, ghrt_model *m, const char **op) {
+    if (v == NULL) {
+        *op = "open on a closed device";
+        return (int)HAILO_INVALID_ARGUMENT;
+    }
+    sigset_t old;
+    block_signals(&old);
+    int rc = open_model(v, path, batch, queue, m, op);
+    restore_signals(&old);
+    return rc;
+}
+
+int ghrt_device_open(hailo_vdevice *v, const char **op) {
+    sigset_t old;
+    block_signals(&old); // the scheduler's threads start here: they inherit the mask
+    hailo_status st = create_vdevice(v);
+    restore_signals(&old);
+    if (st != HAILO_SUCCESS) *op = "create vdevice";
+    return (int)st;
+}
+
+int ghrt_device_close(hailo_vdevice v) {
+    sigset_t old;
+    block_signals(&old);
+    hailo_status st = hailo_release_vdevice(v);
+    restore_signals(&old);
+    return (int)st;
 }
 
 static int input_info(ghrt_model *m, ghrt_stream_info *out) {
