@@ -1,0 +1,7 @@
+.git
+.claude
+.github
+*.hef
+hailort.log
+go.work
+go.work.sum
