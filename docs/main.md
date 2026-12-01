@@ -3,9 +3,8 @@
 Go bindings for **HailoRT**, the runtime of Hailo AI accelerators, plus pure-Go decoders
 for the output formats of common detection models.
 
-Status: working, not yet released. The binding, NMS parsing and the YOLO26 decoder run
-on a Raspberry Pi 5 with a Hailo‑8 M.2 card (see [Measured](#measured)); unit, fuzz and
-device tests pass.
+Status: v0.1.0. The binding, NMS parsing and the YOLO26 decoder run on a Raspberry Pi 5
+with a Hailo‑8 M.2 card (see [Measured](#measured)); unit, fuzz and device tests pass.
 
 ## Why
 

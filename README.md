@@ -9,8 +9,12 @@ accelerators (Hailo‑8, Hailo‑8L), plus pure-Go decoders for detection model 
   Go's preemption signals can't break HailoRT's waits.
 - Decoders in `postprocess`, with no cgo, testable anywhere.
 
-Status: working, not yet released. See [docs/main.md](docs/main.md) for the design and
-measurements on a Raspberry Pi 5 with a Hailo‑8.
+Status: v0.1.0, tested on a Raspberry Pi 5 with a Hailo‑8 (HailoRT 4.23). See
+[docs/main.md](docs/main.md) for the design and measurements.
+
+```
+go get github.com/eduardpaul/go-hailort@v0.1.0
+```
 
 Requires HailoRT 4.x (`libhailort.so`, `hailort.h`) and cgo. Models are not included.
 
