@@ -13,3 +13,5 @@ Status: working, not yet released. See [docs/main.md](docs/main.md) for the desi
 measurements on a Raspberry Pi 5 with a Hailo‑8.
 
 Requires HailoRT 4.x (`libhailort.so`, `hailort.h`) and cgo. Models are not included.
+
+MIT licence (LICENSE).

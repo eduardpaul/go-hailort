@@ -268,8 +268,8 @@ the host writes and reads. Real use (a few cameras at 5 fps) needs 15 fps. Pipel
 
 ## Licences
 
-The binding's own licence: to choose before the first release. HailoRT is MIT.
-Models are not included; most YOLO models are AGPL‑3.0 (Ultralytics).
+go-hailort is MIT (LICENSE). HailoRT is MIT. Models are not included; most YOLO models
+are AGPL‑3.0 (Ultralytics).
 
 ## Roadmap
 
